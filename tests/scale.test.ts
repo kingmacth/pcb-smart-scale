@@ -2,7 +2,7 @@ import assert from 'node:assert/strict';
 import { test } from 'node:test';
 import { isWidthOnlyTrackRule } from '../src/adapter';
 import { rewriteArchivePcb } from '../src/archive';
-import { chooseRouteRemovals } from '../src/drc-cleanup';
+import { chooseRouteRemovals, newCleanupViolations } from '../src/drc-cleanup';
 import { identifyOutline, near, polygonSource, sameGeometry } from '../src/geometry';
 import { defaults, fingerprint, MIL_MM, type Geometry, type Item, type Point, type Snapshot } from '../src/model';
 import { planScale } from '../src/planner';
@@ -355,6 +355,17 @@ test('DRC 清理优先解决必删项，同一冲突保留可用的另一侧', (
   assert.deepEqual(chosen[0].violations.map(r => r.globalIndex), ['pair', 'mandatory']);
 });
 
+test('已有冲突的坐标和顺序变化不算新增，缺少明确对方图元时不清理', () => {
+  const source = board();
+  const existing = spacing('old', 'main', 'led.1');
+  const updated = { ...spacing('updated', 'led.1', 'main'), layerIds: [2], position: p(700, 650) };
+  const ambiguous = spacing('before-unknown', 'via', 'unknown-before');
+  const added = spacing('new', 'bottom', 'smd');
+  const after = [updated, { ...updated, globalIndex: 'duplicate' }, spacing('unknown', 'branch', 'unknown-after'),
+    spacing('missing-peer', 'branch', ''), spacing('potential-old', 'via', 'smd'), added];
+  assert.deepEqual(newCleanupViolations(source, source, [existing, ambiguous], after), [added]);
+});
+
 test('缩放后自动删除冲突走线和过孔，保留元件冲突及飞线并可撤销', async () => {
   const source = board();
   source.items.push(primitive('pour', 'pour', {
@@ -371,6 +382,8 @@ test('缩放后自动删除冲突走线和过孔，保留元件冲突及飞线�
   const flyline: IPCB_Ratline = { primitiveId: 'rat1', net: 'N1', startId: 'led.1', endId: 'smd',
     start: p(1030, 1000), end: p(1600, 1250), length: 622, locked: false };
   const component = spacing('components', 'led.1', 'next-pin');
+  const existing = spacing('existing', 'branch', 'smd');
+  const existingMoved = { ...existing, position: p(720, 710), globalIndex: 'moved' };
   const port: Port = {
     ...fake.port,
     async beginGroup() { assert(!groupOpen); groupOpen = true; return 'fixture-group'; },
@@ -380,9 +393,9 @@ test('缩放后自动删除冲突走线和过孔，保留元件冲突及飞线�
     async rebuild() { pours++; },
     async drc() {
       assert(!groupOpen, '原生 DRC 必须读取已提交的变更');
-      if (!fake.writes()) return [];
+      if (!fake.writes()) return [existing];
       const { items } = await fake.port.read();
-      return [component,
+      return [component, existingMoved,
         ...items.some(p => p.id === 'main') ? [spacing('line', 'main', 'led.1')] : [],
         ...items.some(p => p.id === 'via') ? [spacing('via', 'via', 'next-pin')] : [],
       ];
@@ -394,7 +407,8 @@ test('缩放后自动删除冲突走线和过孔，保留元件冲突及飞线�
   assert.equal(result.status, '完成', result.message);
   assert.equal(pours, 2);
   assert.deepEqual(result.removedRoutes?.map(r => r.item.id), ['main', 'via']);
-  assert.deepEqual(result.afterDrc, [component]);
+  assert.deepEqual(result.afterDrc, [component, existingMoved]);
+  assert(result.actual?.items.some(p => p.id === 'branch'));
   assert.deepEqual(result.newRatlines, [flyline]);
   assert.deepEqual(result.remainingRatlines, [flyline]);
   assert(result.removedContacts?.some(p => p.a === 'via' || p.b === 'via'));
@@ -469,8 +483,9 @@ test('布局优先在走线被换号或丢失后继续，按网络审核并执�
   assert(opened.some(([id, net]) => id === newId && net === 'N1'));
   assert(opened.some(([id, net]) => id === 'other-net' && net === 'N2'));
   assert(result.routingIssues?.some(issue => issue.net === 'N1' && issue.ids?.includes('bottom')));
-  assert.deepEqual(result.removedRoutes?.map(r => r.item.id), [newId]);
-  assert.deepEqual(result.afterDrc, []);
+  assert.equal(result.removedRoutes, undefined);
+  assert.deepEqual(result.afterDrc, [spacing('rekeyed-line-conflict', newId, 'led.1')]);
+  assert(result.actual?.items.some(p => p.id === newId));
   assert.deepEqual(result.reorganizedNets, ['N1']);
   assert.equal(afterDrc, true);
   assert.equal(state.current()?.routeIdentityChanged, true);
@@ -483,8 +498,14 @@ test('布局优先将重连冲突、孔跨度约束和不可用 DRC 留作核查
   const plan = planScale(source, defaults('routing', 186.5, 282));
   assert(!plan.issues.some(p => p.level === 'block'));
   assert(!plan.changes.some(p => p.id === 'via'));
-  const result = await execute({ ...fake.port, async drc() { throw Error('DRC 正在检查中'); } }, plan, state.hooks);
+  const after = spacing('without-baseline', 'main', 'smd');
+  const result = await execute({ ...fake.port, async drc() {
+    if (!fake.writes()) throw Error('DRC 正在检查中');
+    return [after];
+  } }, plan, state.hooks);
   assert.equal(result.status, '完成', result.message);
   assert.deepEqual(result.actual?.items.find(p => p.id === 'via'), source.items.find(p => p.id === 'via'));
-  assert(result.routingIssues?.some(issue => issue.message.includes('DRC 正在检查中')));
+  assert(result.routingIssues?.some(issue => issue.message.includes('已跳过自动清理')));
+  assert.deepEqual(result.afterDrc, [after]);
+  assert(result.actual?.items.some(p => p.id === 'main'));
 });

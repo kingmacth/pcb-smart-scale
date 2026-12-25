@@ -15,8 +15,51 @@ const removableErrors = new Set([
   '安全间距', '其他间距', '短路', '线宽', '走线宽度', '孔径', '过孔直径', '焊环',
 ]);
 
+const pairErrors = new Set([
+  'safe spacing', 'other spacing', 'clearance', 'short circuit', 'short', '安全间距', '其他间距', '短路',
+]);
+const errorType = (v: IPCB_DrcViolation) => v.errorType.trim().toLowerCase();
+
 function objectIds(v: IPCB_DrcViolation): string[] {
   return [...new Set([v.obj1, v.obj2].filter((id): id is string => !!id))];
+}
+
+export function newCleanupViolations(
+  original: Snapshot, actual: Snapshot, before: IPCB_DrcViolation[], after: IPCB_DrcViolation[],
+): IPCB_DrcViolation[] {
+  const index = (s: Snapshot) => new Map(s.items.flatMap(p => [p, ...(p.pins ?? [])]).map(p => [p.id, p] as const));
+  const originalItems = index(original), actualItems = index(actual);
+  const byRule = (v: IPCB_DrcViolation) => JSON.stringify([v.ruleName, errorType(v)]);
+  const byObject = (v: IPCB_DrcViolation) => JSON.stringify([byRule(v), objectIds(v).sort()]);
+  const requiresPeer = (v: IPCB_DrcViolation) => pairErrors.has(errorType(v)) || !!v.obj2Type;
+  const hasRequiredIds = (v: IPCB_DrcViolation) => !!v.obj1 && (!requiresPeer(v) || !!v.obj2);
+  const seen = new Set<string>();
+  const uncertainObjects = new Map<string, Set<string>>();
+  const uncertainRules = new Set<string>();
+  for (const violation of before) {
+    if (!removableErrors.has(errorType(violation))) continue;
+    const ids = objectIds(violation), rule = byRule(violation);
+    const known = ids.filter(id => originalItems.has(id));
+    if (hasRequiredIds(violation) && known.length === ids.length) {
+      // Positions, layer subsets and duplicate marker counts can change for the same conflict.
+      seen.add(byObject(violation));
+    } else if (known.length) {
+      const uncertain = uncertainObjects.get(rule) ?? new Set<string>();
+      for (const id of known) uncertain.add(id);
+      uncertainObjects.set(rule, uncertain);
+    } else {
+      uncertainRules.add(rule);
+    }
+  }
+  return after.filter(violation => {
+    if (!removableErrors.has(errorType(violation)) || !hasRequiredIds(violation) ||
+        seen.has(byObject(violation)) || uncertainRules.has(byRule(violation))) return false;
+    return objectIds(violation).every(id => {
+      const from = originalItems.get(id), to = actualItems.get(id);
+      return from && to && from.kind === to.kind && from.net === to.net && from.layer === to.layer &&
+        from.width === to.width && from.invariant === to.invariant && !uncertainObjects.get(byRule(violation))?.has(id);
+    });
+  });
 }
 
 export function chooseRouteRemovals(snapshot: Snapshot, settings: Settings, violations: IPCB_DrcViolation[]): RouteRemoval[] {
@@ -34,7 +77,7 @@ export function chooseRouteRemovals(snapshot: Snapshot, settings: Settings, viol
   const pending = new Map<number, string[]>();
   const byId = new Map<string, Set<number>>();
   for (const [index, violation] of violations.entries()) {
-    if (!removableErrors.has(violation.errorType.trim().toLowerCase())) continue;
+    if (!removableErrors.has(errorType(violation))) continue;
     const ids = objectIds(violation).filter(id => allowed.has(id));
     if (!ids.length) continue;
     pending.set(index, ids);

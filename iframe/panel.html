@@ -88,7 +88,7 @@
   <dialog id="execute-confirm" aria-labelledby="execute-confirm-title">
     <h2 id="execute-confirm-title">执行前备份提醒</h2>
     <p>缩放会修改当前 PCB。建议在工程副本中执行，并将执行前的备份导出到本地。</p>
-    <p id="cleanup-warning" hidden>缩放后将自动删除存在 DRC 冲突的直走线和过孔，可能需要按飞线补线。涉及元件的冲突会在完成后列出。</p>
+    <p id="cleanup-warning" hidden>自动清理只处理缩放新增且能明确识别的 DRC 冲突。已有违规和无法确认的冲突留待人工检查，清理后可能需要按飞线补线。</p>
     <p id="backup-status" role="status"></p>
     <div class="actions">
       <button id="confirm-backup">导出备份</button>

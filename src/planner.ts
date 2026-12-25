@@ -260,7 +260,7 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
   }
   if (!layout && !layoutFirst && changes.length && !settings.drc) block('保留布线模式需要执行前后详细 DRC');
   if (!layout && changes.length && settings.cleanupDrcRoutes) {
-    review('缩放后会按原生 DRC 清理冲突直走线和过孔，可能产生需要人工补线的飞线');
+    review('自动清理仅处理缩放后新增且可识别的 DRC 冲突，可能产生需要人工补线的飞线');
   }
   if (!layout && changes.length && snapshot.items.some(p => p.kind === 'fill' && snapshot.copperLayers.includes(p.layer ?? -1))) {
     (layoutFirst ? review : block)('固体铜填充可能承担网络连通，当前无法独立验证填充内的物理连接');

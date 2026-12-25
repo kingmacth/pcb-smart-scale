@@ -1,5 +1,5 @@
 import { errorText } from './adapter';
-import { chooseRouteRemovals, componentConflicts, type ComponentConflict, type RouteRemoval } from './drc-cleanup';
+import { chooseRouteRemovals, componentConflicts, newCleanupViolations, type ComponentConflict, type RouteRemoval } from './drc-cleanup';
 import { distance, sameGeometry, sub } from './geometry';
 import { DIMENSION_TOLERANCE, EPS, MIL_MM, fingerprint, type Change, type Contact, type Item, type Plan, type Snapshot } from './model';
 import { contacts, isTrace, lostContacts, missingNativeContacts, reconnect } from './topology';
@@ -290,7 +290,9 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
       return undefined;
     }
   }
-  const beforeDrc = settings.drc ? await inspect('缩放前 DRC 未完成', () => port.drc()) : undefined;
+  const beforeDrc = settings.drc ? await inspect(
+    cleanupEnabled ? '缩放前 DRC 未完成，已跳过自动清理' : '缩放前 DRC 未完成', () => port.drc(),
+  ) : undefined;
   const beforeRatlines = port.ratlines ? await inspect('缩放前飞线未能读取', () => port.ratlines!()) : undefined;
   if (hooks.cancelled()) throw Error('操作已取消');
   const first = new Set(['component', 'pad', 'via']);
@@ -489,17 +491,18 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
       afterDrc = await inspect('缩放后 DRC 未完成', () => port.drc());
       newDrc = beforeDrc && afterDrc ? drcDelta(beforeDrc, afterDrc) : undefined;
     }
-    if (cleanupEnabled && (layoutFirst || !lost.length) && poursReady && afterDrc && !hooks.cancelled()) {
-      const fixedRoutes = new Set([...settings.fixed, ...(settings.mode === 'groups' ? settings.groups.flat() : [])]);
-      const constrainedNets = new Set(original.items.filter(p => routeItem(p) && (p.locked || fixedRoutes.has(p.id))).map(p => p.net));
-      const cleanupSnapshot = layoutFirst ? { ...actual, items: actual.items.filter(p => {
-        const source = originals.get(p.id);
-        if (source) return equivalentRoute(source, p);
-        return !!p.net && !constrainedNets.has(p.net) && original.items.some(old => equivalentRoute(old, p));
-      }) } : actual;
-      const selected = chooseRouteRemovals(cleanupSnapshot, { ...settings,
+    if (cleanupEnabled && (layoutFirst || !lost.length) && poursReady && beforeDrc && afterDrc && !hooks.cancelled()) {
+      const unverifiedRoutes = new Set(actual.items.filter(item => {
+        if (!routeItem(item)) return false;
+        const source = originals.get(item.id);
+        const geometry = affected.get(item.id)?.after ?? source?.geometry;
+        return !geometry || !routeAt(item, geometry, actual.ySign);
+      }).map(item => item.id));
+      const eligible = newCleanupViolations(original, actual, beforeDrc, afterDrc)
+        .filter(v => !unverifiedRoutes.has(v.obj1) && (!v.obj2 || !unverifiedRoutes.has(v.obj2)));
+      const selected = chooseRouteRemovals(actual, { ...settings,
         vias: settings.vias && !!port.removeVias && !!port.restoreVia,
-      }, afterDrc);
+      }, eligible);
       if (selected.length) {
         const removedIds = new Set(selected.map(({ item }) => item.id));
         const retained = expected.filter(p => !removedIds.has(p.id));
@@ -515,8 +518,7 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
           }
           await port.ensureDocument(original.document);
           journal.cleanup ??= [];
-          journal.routeIdentityChanged ||= batch.some(({ item }) => !originals.has(item.id));
-          journal.cleanup.push(...batch.filter(({ item }) => originals.has(item.id)).map(({ item }) => ({
+          journal.cleanup.push(...batch.map(({ item }) => ({
             id: item.id, kind, before: item.geometry, after: null,
           })));
           journal.repour ||= requiresRepour;
@@ -550,7 +552,6 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
         removedRoutes = selected.filter(({ item }) => !actualIds.has(item.id));
         removedIds.clear();
         for (const { item } of removedRoutes) removedIds.add(item.id);
-        for (const [id, replacement] of aliases) if (removedIds.has(replacement)) removedIds.add(id);
         removedContacts = plan.contacts.filter(c => removedIds.has(c.a) || removedIds.has(c.b));
         const stillPresent = plan.contacts.filter(c => !removedIds.has(c.a) && !removedIds.has(c.b));
         lost = [...lostContacts(stillPresent.filter(c => !c.nativeOnly), contacts(actual.items, actual)),
@@ -572,7 +573,6 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
     if (layoutFirst) verifyLayout(final);
     else verifyItems(expected, final);
     const deleted = new Set(removedRoutes?.map(({ item }) => item.id));
-    for (const [id, replacement] of aliases) if (deleted.has(replacement)) deleted.add(id);
     if (!layoutFirst && settings.mode !== 'layout' &&
         missingNativeContacts(plan.contacts.filter(c => !deleted.has(c.a) && !deleted.has(c.b)), final.items).length) {
       throw Error('命令组提交后，EDA 无法确认原有偏心接触');
