@@ -54,11 +54,16 @@ function samples(center: Point, radius: number, start: number, sweep: number, to
   });
 }
 
-export function arcPoints(a: Point, b: Point, degrees: number, tolerance = 0.05): Point[] {
+export function arcCenter(a: Point, b: Point, degrees: number): Point {
   const sweep = degrees * Math.PI / 180;
   if (!sweep || Math.abs(sweep) >= 2 * Math.PI || near(a, b)) throw Error('无法解释圆弧');
   const offset = 0.5 / Math.tan(sweep / 2);
-  const center = add(lerp(a, b, 0.5), { x: (a.y - b.y) * offset, y: (b.x - a.x) * offset });
+  return add(lerp(a, b, 0.5), { x: (a.y - b.y) * offset, y: (b.x - a.x) * offset });
+}
+
+export function arcPoints(a: Point, b: Point, degrees: number, tolerance = 0.05): Point[] {
+  const sweep = degrees * Math.PI / 180;
+  const center = arcCenter(a, b, degrees);
   const radius = distance(center, a);
   const points = samples(center, radius, Math.atan2(a.y - center.y, a.x - center.x), sweep, tolerance);
   points[0] = a;
@@ -113,6 +118,30 @@ export function polygonSource(points: Point[], ySign: 1 | -1): Shape {
 
 export function isCurved(source: Shape): boolean {
   return source.includes('CIRCLE') || source.includes('ARC') || source.includes('CARC');
+}
+
+export function polygonCircle(source: Shape, ySign: 1 | -1): { center: Point; radius: number } | undefined {
+  if (source[0] === 'CIRCLE') {
+    const [, x, y, radius] = source;
+    if (source.length !== 4 || typeof x !== 'number' || typeof y !== 'number' || typeof radius !== 'number' ||
+        ![x, y, radius].every(Number.isFinite) || radius <= 0) throw Error('圆形边界无效');
+    return { center: { x, y: y * ySign }, radius };
+  }
+  if (!source.includes('ARC') || source.includes('L') || source.includes('CARC')) return undefined;
+  const points = polygonPoints(source, ySign);
+  if (!near(points[0], points[points.length - 1])) return undefined;
+  const box = bounds(points);
+  const center = { x: (box.minX + box.maxX) / 2, y: (box.minY + box.maxY) / 2 };
+  const radius = distance(center, points[0]);
+  if (radius <= EPS || points.some(p => Math.abs(distance(center, p) - radius) > EPS)) return undefined;
+  return { center, radius };
+}
+
+export function orthogonalAxis(g: Geometry): 'x' | 'y' | undefined {
+  if (g.type !== 'segment' || near(g.a, g.b)) return undefined;
+  if (Math.abs(g.a.x - g.b.x) <= EPS) return 'x';
+  if (Math.abs(g.a.y - g.b.y) <= EPS) return 'y';
+  return undefined;
 }
 
 export function geometryPoints(item: Item, ySign: 1 | -1): Point[] {
@@ -205,6 +234,8 @@ export function sameGeometry(a: Geometry, b: Geometry, ySign: 1 | -1): boolean {
   if (a.type === 'point' && b.type === 'point') return near(a.at, b.at);
   if (a.type === 'segment' && b.type === 'segment') return near(a.a, b.a) && near(a.b, b.b);
   if (a.type === 'polygon' && b.type === 'polygon') {
+    const circleA = polygonCircle(a.source, ySign), circleB = polygonCircle(b.source, ySign);
+    if (circleA && circleB) return near(circleA.center, circleB.center) && Math.abs(circleA.radius - circleB.radius) <= EPS;
     const lhs = polygonPoints(a.source, ySign), rhs = polygonPoints(b.source, ySign);
     if (lhs.length !== rhs.length) return false;
     if (lhs.every((p, i) => near(p, rhs[i]))) return true;

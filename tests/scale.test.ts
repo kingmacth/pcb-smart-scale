@@ -3,7 +3,7 @@ import { test } from 'node:test';
 import { isWidthOnlyTrackRule } from '../src/adapter';
 import { rewriteArchivePcb } from '../src/archive';
 import { chooseRouteRemovals, newCleanupViolations } from '../src/drc-cleanup';
-import { identifyOutline, near, polygonSource, sameGeometry } from '../src/geometry';
+import { identifyOutline, near, polygonCircle, polygonSource, sameGeometry } from '../src/geometry';
 import { defaults, fingerprint, MIL_MM, type Geometry, type Item, type Point, type Snapshot } from '../src/model';
 import { planScale } from '../src/planner';
 import { reportData } from '../src/report';
@@ -41,6 +41,60 @@ test('外轮廓、内开槽和非等比毫米尺寸', () => {
   assert.equal(plan.issues.filter(i => i.level === 'block').length, 0);
 });
 
+test('非等比缩放仅移动圆孔和双面圆形丝印的圆心', () => {
+  const source = board();
+  const circle = (id: string, layer: number, x: number, y: number) => primitive(id, 'polyline', {
+    type: 'polygon', source: ['CIRCLE', x, y, 125],
+  }, { layer, width: 10 });
+  source.items.push(circle('round-cutout', 11, 4000, 3500), circle('top-silk', 3, 5000, 3500),
+    circle('bottom-silk', 4, 5200, 5500), circle('drill-drawing', 56, 2000, 2500));
+  source.items.push(primitive('arc-cutout-a', 'arc', line(p(7100, 4800), p(6900, 4800)), { layer: 11, angle: 180 }),
+    primitive('arc-cutout-b', 'arc', line(p(6900, 4800), p(7100, 4800)), { layer: 11, angle: 180 }));
+  source.outline = identifyOutline(source.items.filter(p => p.layer === 11), source.ySign);
+  const plan = planScale(source, routing());
+  assert(!plan.issues.some(i => i.level === 'block'));
+  for (const item of source.items.filter(p => ['round-cutout', 'top-silk', 'bottom-silk', 'drill-drawing'].includes(p.id))) {
+    const change = plan.changes.find(c => c.id === item.id);
+    assert(change?.before.type === 'polygon' && change.after?.type === 'polygon');
+    const old = polygonCircle(change.before.source, 1)!, moved = polygonCircle(change.after.source, 1)!;
+    assert.equal(moved.radius, old.radius);
+    assert(near(moved.center, p(old.center.x * plan.scale.x, old.center.y * plan.scale.y)));
+  }
+  for (const id of ['arc-cutout-a', 'arc-cutout-b']) {
+    const change = plan.changes.find(c => c.id === id);
+    assert(change?.before.type === 'segment' && change.after?.type === 'segment');
+    assert(near(p(change.before.b.x - change.before.a.x, change.before.b.y - change.before.a.y),
+      p(change.after.b.x - change.after.a.x, change.after.b.y - change.after.a.y)));
+    assert(near(p((change.after.a.x + change.after.b.x) / 2, change.after.a.y), p(7000 * plan.scale.x, 4800 * plan.scale.y)));
+  }
+  assert.equal(plan.predicted.find(i => i.id === 'hole')?.invariant, source.items.find(i => i.id === 'hole')?.invariant);
+});
+
+test('焊盘偏心且长宽缩放比例不同时，横线与竖线仍贴合焊盘', async () => {
+  const source = board();
+  const addRoute = (id: string, a: Point, b: Point, first: Point, second: Point) => {
+    for (const [i, center] of [first, second].entries()) {
+      source.items.push(primitive(id + '-pad-' + i, 'pad', { type: 'point', at: center }, {
+        layer: 1, net: id, pad: { number: String(i), diameter: 70, outer: 70, shapeKnown: true, mechanical: false },
+      }));
+    }
+    source.items.push(primitive(id, 'line', line(a, b), { layer: 1, net: id, width: 10 }));
+  };
+  addRoute('horizontal', p(4600, 4200), p(5100, 4200), p(4600, 4180), p(5100, 4220));
+  addRoute('vertical', p(6200, 4000), p(6200, 4700), p(6180, 4000), p(6220, 4700));
+  const plan = planScale(source, { ...defaults('routing', 186.5, 282), optimize45: true });
+  const { port } = testPort(source);
+  const result = await execute(port, plan, makeHooks().hooks);
+  assert.equal(result.status, '完成', result.message);
+  for (const [id, axis] of [['horizontal', 'y'], ['vertical', 'x']] as const) {
+    const g = result.actual?.items.find(i => i.id === id)?.geometry;
+    assert(g?.type === 'segment');
+    assert.equal(g.a[axis], g.b[axis]);
+    assert(!result.lost?.some(c => c.net === id));
+    assert(!sameGeometry(g, source.items.find(i => i.id === id)!.geometry, source.ySign));
+  }
+});
+
 test('编辑器反转闭合轮廓的绕向及起点时仍能通过几何回读核对', () => {
   const a = p(20, 20), b = p(100, 20), c = p(100, 40), d = p(20, 40);
   const expected: Geometry = { type: 'polygon', source: polygonSource([a, b, c, d, a], 1) };
@@ -64,13 +118,15 @@ test('焊盘偏心接触、跨层过孔和 T 型分支跟随实际目标节点',
 });
 
 test('刚性组只平移，手动固定定位孔', () => {
-  const config = { ...routing(), mode: 'groups' as const, groups: [['led', 'main', 'via']], fixed: ['hole'] };
+  const config = { ...routing(), layoutFirst: true, mode: 'groups' as const, groups: [['led', 'main', 'via']], fixed: ['hole'] };
   const plan = planScale(board(), config);
   assert.equal(plan.issues.filter(i => i.level === 'block').length, 0);
   const main = plan.changes.find(p => p.id === 'main')!;
   assert(main.before.type === 'segment' && main.after?.type === 'segment');
   assert(Math.abs((main.before.b.x - main.before.a.x) - (main.after.b.x - main.after.a.x)) < 1e-9);
   assert(!plan.changes.some(c => c.id === 'hole'));
+  assert(!plan.changes.some(c => c.id === 'bottom'));
+  assert(plan.issues.some(i => i.localRoute && i.ids?.includes('bottom') && i.level === 'review'));
 });
 
 test('锁定板框和受保护网络阻止改写，无效输入拒绝预览', () => {

@@ -1,4 +1,4 @@
-import { add, bounds, contains, distance, geometryPoints, lerp, near, project, segmentDistance, sub } from './geometry';
+import { add, bounds, contains, distance, geometryPoints, lerp, near, orthogonalAxis, project, segmentDistance, sub } from './geometry';
 import { EPS, MULTI, hasUnknownViaSpan, type Contact, type Issue, type Item, type Point, type Snapshot } from './model';
 
 interface CopperShape {
@@ -250,6 +250,65 @@ interface Route {
   fixed: boolean;
 }
 
+function touchesTerminals(node: Node, point: Point): boolean {
+  return node.terminalAnchors.every(({ terminal, radius }) =>
+    distance(point, terminal.points[0]) <= radius + terminal.radius + EPS || padReach(terminal, point, point, radius));
+}
+
+function keepOrthogonal(nodes: Node[], routes: Route[], nativeFixed: Set<Node>, issues: Issue[]): void {
+  function routeAxis(route: Route) { return orthogonalAxis(route.original.geometry); }
+  for (const axis of ['x', 'y'] as const) {
+    const links = new Map<Node, Node[]>();
+    function join(a: Node, b: Node) {
+      if (!links.has(a)) links.set(a, []);
+      if (!links.has(b)) links.set(b, []);
+      links.get(a)!.push(b);
+      links.get(b)!.push(a);
+    }
+    const fixed = new Set(nativeFixed);
+    for (const route of routes) if (routeAxis(route) === axis) join(route.a, route.b);
+    for (const node of nodes) {
+      if (node.anchors.length) fixed.add(node);
+      for (const { route } of node.dependencies) {
+        if (routeAxis(route) === axis) join(node, route.a);
+        else {
+          fixed.add(node);
+          if (!routeAxis(route)) { fixed.add(route.a); fixed.add(route.b); }
+        }
+      }
+    }
+    const visited = new Set<Node>();
+    for (const start of links.keys()) {
+      if (visited.has(start)) continue;
+      const group = [start];
+      visited.add(start);
+      for (let i = 0; i < group.length; i++) {
+        for (const peer of links.get(group[i])!) {
+          if (visited.has(peer)) continue;
+          visited.add(peer);
+          group.push(peer);
+        }
+      }
+      const anchored = group.filter(node => fixed.has(node)).map(node => node.done![axis]);
+      const preferred = [...new Set(group.flatMap(node => [node.done![axis], ...node.base.map(point => point[axis])]))]
+        .sort((a, b) => a - b);
+      const middle = preferred[Math.floor(preferred.length / 2)];
+      const candidates = anchored.length ? [anchored[0]] :
+        [middle, ...preferred, ...preferred.slice(1).map((value, i) => (value + preferred[i]) / 2)];
+      const shared = candidates.find(value => anchored.every(anchor => Math.abs(anchor - value) <= EPS) &&
+        group.every(node => fixed.has(node) || touchesTerminals(node, { ...node.done!, [axis]: value })));
+      if (shared === undefined) {
+        const affected = [...new Set(group.flatMap(node => node.incident))]
+          .filter(route => !route.fixed && routeAxis(route) === axis);
+        if (affected.length) issues.push({ level: 'block', message: '保持原横竖方向时无法同时满足焊盘或分支连接',
+          ids: affected.map(route => route.original.id), net: affected[0].original.net, localRoute: true });
+        continue;
+      }
+      for (const node of group) if (!fixed.has(node)) node.done = { ...node.done!, [axis]: shared };
+    }
+  }
+}
+
 export function reconnect(original: Item[], predicted: Item[], snapshot: Snapshot,
   isFixed: (item: Item) => boolean, issues: Issue[]): Contact[] {
   const target = new Map(predicted.flatMap(p => [p, ...(p.pins ?? [])]).map(p => [p.id, p]));
@@ -348,9 +407,7 @@ export function reconnect(original: Item[], predicted: Item[], snapshot: Snapsho
     const required = [...node.anchors, ...node.dependencies.map(({ route, t, offset }) =>
       add(lerp(solve(route.a), solve(route.b), t), offset))];
     const choices = required.length ? required : [...node.terminalAnchors.map(anchor => anchor.preferred), ...node.base];
-    const validTerminalPosition = (p: Point) => node.terminalAnchors.every(({ terminal, radius }) =>
-      distance(p, terminal.points[0]) <= radius + terminal.radius + EPS || padReach(terminal, p, p, radius));
-    const position = choices.find(validTerminalPosition);
+    const position = choices.find(p => touchesTerminals(node, p));
     node.done = position ?? choices[0];
     node.active = false;
     if (!position || required.some(candidate => !near(candidate, node.done!))) {
@@ -364,6 +421,7 @@ export function reconnect(original: Item[], predicted: Item[], snapshot: Snapsho
   const referenced = new Set(nodes.flatMap(node => node.dependencies.flatMap(({ route }) => [route.a, route.b])));
   const free = (node: Node) => !node.anchors.length && !node.terminalAnchors.length && !node.dependencies.length && !referenced.has(node);
   const pending: Contact[] = [];
+  const nativeFixed = new Set<Node>();
   for (const { route, terminal, at } of interior) {
     const a = route.a.done!, b = route.b.done!;
     const nearest = project(at, a, b);
@@ -393,9 +451,11 @@ export function reconnect(original: Item[], predicted: Item[], snapshot: Snapsho
     const contact: Contact = { a: pad.item.id, b: route.original.id, net: pad.item.net!, layers,
       terminal: true, nativeOnly: true };
     pending.push(contact);
+    nativeFixed.add(node);
     issues.push({ level: 'review', message: 'EDA 已确认原有偏心接触，缩放后须再次由 EDA 确认',
       ids: [contact.a, contact.b], net: contact.net });
   }
+  keepOrthogonal(nodes, [...routeMap.values()], nativeFixed, issues);
   for (const route of routeMap.values()) {
     route.predicted.geometry = { type: 'segment', a: route.a.done!, b: route.b.done! };
     if (near(route.a.done!, route.b.done!)) {

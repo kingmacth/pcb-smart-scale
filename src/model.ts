@@ -124,6 +124,7 @@ export interface Issue {
   message: string;
   ids?: string[];
   net?: string;
+  localRoute?: boolean;
 }
 
 export interface Contact {

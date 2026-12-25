@@ -410,11 +410,13 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
         const input = new Set(settings.mode === 'groups' ? settings.groups.flat() : []);
         const issues: Plan['issues'] = [];
         reconnect(original.items, targets, original, p => !affected.has(p.id) || input.has(p.id), issues);
-        const blockedNets = new Set(issues.filter(issue => issue.level === 'block').map(issue => issue.net));
+        const blockedNets = new Set(issues.filter(issue => issue.level === 'block' && !issue.localRoute).map(issue => issue.net));
+        const blockedRoutes = new Set(issues.filter(issue => issue.level === 'block' && issue.localRoute)
+          .flatMap(issue => issue.ids ?? []));
         for (const p of targets) {
           const change = affected.get(p.id);
           if (!change || !isTrace(p, original)) continue;
-          if (blockedNets.has(p.net)) {
+          if (!input.has(p.id) && (blockedRoutes.has(p.id) || blockedNets.has(p.net))) {
             skipped.add(p.id);
             routeReview('按实际焊盘和过孔位置重连时出现冲突，该走线留待人工调整', p.id);
           } else {

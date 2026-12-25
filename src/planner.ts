@@ -1,5 +1,5 @@
-import { add, bounds, contains, cross, distance, geometryPoints, identifyOutline, isCurved, mapGeometry,
-  near, sameGeometry, segmentDistance, sub } from './geometry';
+import { add, arcCenter, bounds, contains, cross, distance, geometryPoints, identifyOutline, isCurved, mapGeometry,
+  near, orthogonalAxis, polygonCircle, sameGeometry, segmentDistance, sub } from './geometry';
 import { DIMENSION_TOLERANCE, EPS, MIL_MM, hasUnknownViaSpan, type Box, type Change, type Contact, type Issue, type Item, type Plan, type Point,
   type Settings, type Snapshot } from './model';
 import { contacts, isTrace, keepPadViaContacts, lostContacts, reconnect, uncertainContacts } from './topology';
@@ -91,6 +91,8 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
   const block = (message: string, p?: Item) => issues.push({ level: 'block', message, ids: p ? [p.id] : undefined, net: p?.net });
   const review = (message: string, p?: Item) => issues.push({ level: 'review', message, ids: p ? [p.id] : undefined, net: p?.net });
   const outlineIds = new Set(snapshot.outline.ids);
+  const circularCutout = (center: Point, radius: number) => snapshot.outline.holes.some(loop =>
+    loop.every(point => Math.abs(distance(point, center) - radius) <= EPS));
   const byId = new Map(snapshot.items.map(p => [p.id, p]));
   const fixed = new Set(settings.fixed);
   const isFixed = (p: Item) => fixed.has(p.id) || settings.respectLocks && p.locked;
@@ -124,6 +126,9 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
     const next = { ...p };
     const isOutline = outlineIds.has(p.id);
     const trace = isTrace(p, snapshot);
+    const silk = p.layer === 3 || p.layer === 4;
+    const mechanicalDrawing = p.layer === 14 || p.layer === 56;
+    const drawing = ['line', 'arc', 'polyline', 'fill'].includes(p.kind);
     if (layout && settings.deleteTracks && trace && !isFixed(p)) {
       if (p.kind === 'line' && !protectedNets.has(p.net ?? '')) deleted.add(p.id);
       else review('该走线保留，类型或设计约束不支持可恢复地删除', p);
@@ -133,9 +138,11 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
       p.kind === 'pad' ? (p.pad?.mechanical ? settings.holes : !layout && settings.pads) :
       p.kind === 'via' ? !layout && settings.vias :
       trace ? traceSelected :
+      mechanicalDrawing && (p.kind === 'arc' || p.geometry.type === 'polygon' && isCurved(p.geometry.source)) ? settings.holes :
+      drawing && silk ? settings.text :
       p.kind === 'fill' || p.kind === 'pour' ? !layout && settings.pours :
       p.kind === 'region' ? settings.keepouts :
-      p.kind === 'text' || p.kind === 'dimension' || ['line', 'arc', 'polyline'].includes(p.kind) && [3, 4].includes(p.layer ?? 0) ? settings.text : false;
+      (p.kind === 'text' || p.kind === 'dimension') && settings.text;
     const offset = groupOffsets.get(p.id);
     if (!selected && !offset || deleted.has(p.id)) return next;
     if (deferredRoute(p)) {
@@ -154,29 +161,38 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
       review('铜层圆弧或折线保留，端点和电气约束由连接校验与 DRC 检查', p);
       return next;
     }
-    if (p.kind === 'arc' && !offset && Math.abs(scale.x - scale.y) > 1e-10) {
-      if (isOutline) block('独立板框圆弧无法原位变为椭圆；请先将其转换为板框折线', p);
-      else review('独立圆弧保留，需手工确认位置', p);
-      return next;
-    }
-    if (p.geometry.type === 'polygon' && isCurved(p.geometry.source)) {
-      if (p.geometry.source.includes('ARC') || p.geometry.source.includes('CARC')) {
-        const flags = p.geometry.source.filter(value => typeof value === 'string');
-        if (!isOutline && flags.some(value => value === 'CARC')) {
-          review('中心圆弧边界待手工处理', p);
-          return next;
-        }
-      }
-      review('曲线边界使用折线近似，按最大缩放方向限制弦误差', p);
-    }
     const transform = offset ? (v: Point) => add(v, offset) : map;
     try {
-      if (p.kind === 'text' || !trace && !isOutline && ['line', 'polyline', 'arc'].includes(p.kind) && [3, 4].includes(p.layer ?? 0)) {
+      const circle = p.geometry.type === 'polygon' && (isOutline || silk || mechanicalDrawing) ?
+        polygonCircle(p.geometry.source, snapshot.ySign) : undefined;
+      const isInnerCircle = circle && isOutline && circularCutout(circle.center, circle.radius);
+      if (circle && (isInnerCircle || !isOutline && (silk || mechanicalDrawing))) {
+        const center = transform(circle.center);
+        next.geometry = { type: 'polygon', source: ['CIRCLE', center.x, center.y * snapshot.ySign, circle.radius] };
+      } else if (p.kind === 'arc' && p.geometry.type === 'segment') {
+        const center = arcCenter(p.geometry.a, p.geometry.b, p.angle ?? 0);
+        if (silk || mechanicalDrawing || isOutline && circularCutout(center, distance(center, p.geometry.a))) {
+          const delta = sub(transform(center), center);
+          next.geometry = mapGeometry(p.geometry, point => add(point, delta), snapshot.ySign);
+        } else if (!offset && Math.abs(scale.x - scale.y) > 1e-10) {
+          if (isOutline) block('独立板框圆弧需要转换为折线后才能进行非等比缩放', p);
+          else review('独立圆弧保留，需手工确认位置', p);
+        } else {
+          next.geometry = mapGeometry(p.geometry, transform, snapshot.ySign);
+        }
+      } else if (p.kind === 'text' || !trace && !isOutline && drawing && silk) {
         const box = bounds(geometryPoints(p, snapshot.ySign));
         const base = { x: (box.minX + box.maxX) / 2, y: (box.minY + box.maxY) / 2 };
         const delta = sub(transform(base), base);
         next.geometry = mapGeometry(p.geometry, v => add(v, delta), snapshot.ySign);
-      } else {
+      } else if (!mechanicalDrawing) {
+        if (p.geometry.type === 'polygon' && isCurved(p.geometry.source)) {
+          if (!isOutline && p.geometry.source.includes('CARC')) {
+            review('中心圆弧边界待手工处理', p);
+            return next;
+          }
+          review('曲线边界使用折线近似，按最大缩放方向限制弦误差', p);
+        }
         next.geometry = mapGeometry(p.geometry, transform, snapshot.ySign, 0.05 / Math.max(1, scale.x, scale.y));
       }
     } catch (error) {
@@ -192,22 +208,29 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
   }).filter(p => !deleted.has(p.id));
   const immutableRoute = (p: Item) => isFixed(p) || rigid.has(p.id) || !traceSelected || deferredRoute(p);
   const unresolvedNets = new Set<string | undefined>();
+  const unresolvedRoutes = new Set<string>();
   let native: Contact[] = [];
   if (traceSelected && settings.reconnect) {
     if (settings.vias) keepPadViaContacts(snapshot.items, predicted, snapshot, p => !immutableRoute(p));
     const routingIssues: Issue[] = [];
     native = reconnect(snapshot.items, predicted, snapshot, immutableRoute, routingIssues);
     if (layoutFirst) {
-      for (const issue of routingIssues) if (issue.level === 'block') unresolvedNets.add(issue.net);
+      for (const issue of routingIssues) {
+        if (issue.level !== 'block') continue;
+        if (issue.localRoute) for (const id of issue.ids ?? []) unresolvedRoutes.add(id);
+        else unresolvedNets.add(issue.net);
+      }
       for (const p of predicted) {
-        if (p.kind === 'line' && isTrace(p, snapshot) && unresolvedNets.has(p.net)) p.geometry = byId.get(p.id)!.geometry;
+        if (p.kind === 'line' && isTrace(p, snapshot) && !rigid.has(p.id) &&
+            (unresolvedRoutes.has(p.id) || unresolvedNets.has(p.net))) p.geometry = byId.get(p.id)!.geometry;
       }
     }
     issues.push(...routingIssues.map(issue => layoutFirst && issue.level === 'block' ?
-      { ...issue, level: 'review' as const, message: `${issue.message}，该网络的直走线留待人工调整` } : issue));
+      { ...issue, level: 'review' as const, message: `${issue.message}，${issue.localRoute ? '相关走线' : '该网络的直走线'}留待人工调整` } : issue));
   }
   if (traceSelected && settings.optimize45) optimizeCorners(predicted, snapshot,
-    p => immutableRoute(p) || protectedNets.has(p.net ?? '') || unresolvedNets.has(p.net), issues);
+    p => immutableRoute(p) || protectedNets.has(p.net ?? '') || unresolvedNets.has(p.net) || unresolvedRoutes.has(p.id) ||
+      !!orthogonalAxis(byId.get(p.id)!.geometry), issues);
 
   let scaledOutline = snapshot.outline;
   try {
