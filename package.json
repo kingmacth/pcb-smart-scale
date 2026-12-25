@@ -1,6 +1,6 @@
 {
   "name": "pcb-smart-scale",
-  "version": "0.1.6",
+  "version": "0.1.7",
   "scripts": {
     "test": "tsx --test tests/*.test.ts",
     "build": "node scripts/build.mjs",

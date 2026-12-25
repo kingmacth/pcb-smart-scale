@@ -9,7 +9,10 @@ await Promise.all([
 ]);
 const manifest = JSON.parse(await readFile('extension.json', 'utf8'));
 const zip = new JSZip();
-for (const file of ['extension.json', 'dist/index.js', 'images/logo.png']) {
+for (const file of [
+  'extension.json', 'dist/index.js', 'README.md', 'CHANGELOG.md', 'TESTING.md',
+  'images/logo.png', 'images/scale-preview.png', 'images/scale-result.png',
+]) {
   zip.file(file, await readFile(file), { createFolders: false });
 }
 const html = await readFile('iframe/panel.html', 'utf8');
