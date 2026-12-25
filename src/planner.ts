@@ -1,8 +1,8 @@
 import { add, arcCenter, bounds, contains, cross, distance, geometryPoints, identifyOutline, isCurved, mapGeometry,
   near, orthogonalAxis, polygonCircle, sameGeometry, segmentDistance, sub } from './geometry';
-import { DIMENSION_TOLERANCE, EPS, MIL_MM, hasUnknownViaSpan, type Box, type Change, type Contact, type Issue, type Item, type Plan, type Point,
+import { DIMENSION_TOLERANCE, EPS, MIL_MM, MULTI, hasUnknownViaSpan, type Box, type Change, type Contact, type Issue, type Item, type Plan, type Point,
   type Settings, type Snapshot } from './model';
-import { contacts, isTrace, keepPadViaContacts, lostContacts, reconnect, uncertainContacts } from './topology';
+import { contacts, isTrace, keepPadViaContacts, lostContacts, reconnect, removableUnroutableLines, uncertainContacts } from './topology';
 
 function anchorPoint(s: Settings, box: Box): Point {
   const { minX, maxX, minY, maxY } = box;
@@ -118,16 +118,18 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
   }
   const layout = settings.mode === 'layout';
   const layoutFirst = !layout && settings.layoutFirst;
+  const eligibleForRemoval = removableUnroutableLines(snapshot, settings);
   const traceSelected = !layout && settings.tracks;
   const deferredRoute = (p: Item) => layoutFirst && (p.kind === 'via' || isTrace(p, snapshot)) &&
     (hasUnknownViaSpan(p) || !!p.net && (protectedNets.has(p.net) || !snapshot.specialRulesKnown));
   const deleted = new Set<string>();
-  const predicted = snapshot.items.map(p => {
+  let predicted = snapshot.items.map(p => {
     const next = { ...p };
     const isOutline = outlineIds.has(p.id);
     const trace = isTrace(p, snapshot);
     const silk = p.layer === 3 || p.layer === 4;
     const mechanicalDrawing = p.layer === 14 || p.layer === 56;
+    const boardCutout = p.kind === 'fill' && p.layer === MULTI;
     const drawing = ['line', 'arc', 'polyline', 'fill'].includes(p.kind);
     if (layout && settings.deleteTracks && trace && !isFixed(p)) {
       if (p.kind === 'line' && !protectedNets.has(p.net ?? '')) deleted.add(p.id);
@@ -138,6 +140,7 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
       p.kind === 'pad' ? (p.pad?.mechanical ? settings.holes : !layout && settings.pads) :
       p.kind === 'via' ? !layout && settings.vias :
       trace ? traceSelected :
+      boardCutout ? settings.outline || settings.holes :
       mechanicalDrawing && (p.kind === 'arc' || p.geometry.type === 'polygon' && isCurved(p.geometry.source)) ? settings.holes :
       drawing && silk ? settings.text :
       p.kind === 'fill' || p.kind === 'pour' ? !layout && settings.pours :
@@ -163,10 +166,10 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
     }
     const transform = offset ? (v: Point) => add(v, offset) : map;
     try {
-      const circle = p.geometry.type === 'polygon' && (isOutline || silk || mechanicalDrawing) ?
+      const circle = p.geometry.type === 'polygon' && (isOutline || boardCutout || silk || mechanicalDrawing) ?
         polygonCircle(p.geometry.source, snapshot.ySign) : undefined;
       const isInnerCircle = circle && isOutline && circularCutout(circle.center, circle.radius);
-      if (circle && (isInnerCircle || !isOutline && (silk || mechanicalDrawing))) {
+      if (circle && (isInnerCircle || !isOutline && (boardCutout || silk || mechanicalDrawing))) {
         const center = transform(circle.center);
         next.geometry = { type: 'polygon', source: ['CIRCLE', center.x, center.y * snapshot.ySign, circle.radius] };
       } else if (p.kind === 'arc' && p.geometry.type === 'segment') {
@@ -209,6 +212,7 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
   const immutableRoute = (p: Item) => isFixed(p) || rigid.has(p.id) || !traceSelected || deferredRoute(p);
   const unresolvedNets = new Set<string | undefined>();
   const unresolvedRoutes = new Set<string>();
+  const unroutableLines: Issue[] = [];
   let native: Contact[] = [];
   if (traceSelected && settings.reconnect) {
     if (settings.vias) keepPadViaContacts(snapshot.items, predicted, snapshot, p => !immutableRoute(p));
@@ -217,16 +221,19 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
     if (layoutFirst) {
       for (const issue of routingIssues) {
         if (issue.level !== 'block') continue;
-        if (issue.localRoute) for (const id of issue.ids ?? []) unresolvedRoutes.add(id);
-        else unresolvedNets.add(issue.net);
+        const deletions = issue.ids?.filter(id => eligibleForRemoval.has(id)) ?? [];
+        if (deletions.length) unroutableLines.push({ ...issue, level: 'review', ids: deletions });
+        for (const id of issue.ids ?? []) unresolvedRoutes.add(id);
+        if (!issue.localRoute) unresolvedNets.add(issue.net);
       }
       for (const p of predicted) {
-        if (p.kind === 'line' && isTrace(p, snapshot) && !rigid.has(p.id) &&
-            (unresolvedRoutes.has(p.id) || unresolvedNets.has(p.net))) p.geometry = byId.get(p.id)!.geometry;
+        if (p.kind === 'line' && isTrace(p, snapshot) && !rigid.has(p.id) && unresolvedRoutes.has(p.id)) {
+          p.geometry = byId.get(p.id)!.geometry;
+        }
       }
     }
     issues.push(...routingIssues.map(issue => layoutFirst && issue.level === 'block' ?
-      { ...issue, level: 'review' as const, message: `${issue.message}，${issue.localRoute ? '相关走线' : '该网络的直走线'}留待人工调整` } : issue));
+      { ...issue, level: 'review' as const, message: `${issue.message}，无法重连的可删除线段将移除` } : issue));
   }
   if (traceSelected && settings.optimize45) optimizeCorners(predicted, snapshot,
     p => immutableRoute(p) || protectedNets.has(p.net ?? '') || unresolvedNets.has(p.net) || unresolvedRoutes.has(p.id) ||
@@ -241,6 +248,25 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
     }
   } catch (error) { block(String(error)); }
 
+  const originalContacts = contacts(snapshot.items, snapshot);
+  const lost = lostContacts(originalContacts, contacts(predicted, snapshot));
+  if (layoutFirst && settings.reconnect) {
+    const planned = new Set(unroutableLines.flatMap(issue => issue.ids ?? []));
+    const traceIds = new Set(snapshot.items.filter(item => isTrace(item, snapshot)).map(item => item.id));
+    for (const contact of lost) {
+      // A lost terminal contact identifies its own trace. Do not infer a deletion from two disconnected tracks.
+      if (!contact.terminal || planned.has(contact.a) || planned.has(contact.b)) continue;
+      const line = eligibleForRemoval.has(contact.a) && !traceIds.has(contact.b) ? contact.a :
+        eligibleForRemoval.has(contact.b) && !traceIds.has(contact.a) ? contact.b : undefined;
+      if (!line) continue;
+      planned.add(line);
+      const issue: Issue = { level: 'review', message: '无法保留与焊盘或过孔的原连接，将删除该直走线供补线',
+        ids: [line], net: contact.net };
+      unroutableLines.push(issue);
+      issues.push(issue);
+    }
+    predicted = predicted.filter(item => !planned.has(item.id));
+  }
   const after = new Map(predicted.map(p => [p.id, p]));
   const changes: Change[] = [];
   for (const original of snapshot.items) {
@@ -250,8 +276,6 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
     }
   }
   const changed = new Set(changes.map(c => c.id));
-  const originalContacts = contacts(snapshot.items, snapshot);
-  const lost = lostContacts(originalContacts, contacts(predicted, snapshot));
   for (const c of lost) {
     issues.push({ level: layout || layoutFirst ? 'review' : 'block', message: layout ? '仅布局后需重新布线：原物理接触将断开' : '原物理接触无法在目标位置保留',
       ids: [c.a, c.b], net: c.net });
@@ -296,5 +320,5 @@ export function planScale(snapshot: Snapshot, settings: Settings): Plan {
     }
   }
   return { settings, original: snapshot, changes, issues, predicted, contacts: [...originalContacts, ...native], box: scaledOutline.box, scale, anchor,
-    requiresRepour: requiresRepour && settings.repour && snapshot.canRepour };
+    requiresRepour: requiresRepour && settings.repour && snapshot.canRepour, unroutableLines };
 }

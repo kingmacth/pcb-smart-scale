@@ -88,6 +88,7 @@
   <dialog id="execute-confirm" aria-labelledby="execute-confirm-title">
     <h2 id="execute-confirm-title">执行前备份提醒</h2>
     <p>缩放会修改当前 PCB。建议在工程副本中执行，并将执行前的备份导出到本地。</p>
+    <p id="unroutable-warning" hidden>布局优先模式会删除无法完成缩放或重连且能确认身份的直走线。请根据处理报告和飞线补线。</p>
     <p id="cleanup-warning" hidden>自动清理只处理缩放新增且能明确识别的 DRC 冲突。已有违规和无法确认的冲突留待人工检查，清理后可能需要按飞线补线。</p>
     <p id="backup-status" role="status"></p>
     <div class="actions">

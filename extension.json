@@ -3,7 +3,7 @@
   "uuid": "9ef82eef4f1348c7a48d64c5087abe74",
   "displayName": "PCB 智能缩放",
   "description": "按目标宽高缩放 PCB 布局，支持叠加预览、走线和过孔处理、DRC 清理与报告导出。",
-  "version": "0.1.9",
+  "version": "0.1.10",
   "publisher": "pcb-smart-scale",
   "engines": { "eda": "^4.1.140" },
   "license": "UNLICENSED",

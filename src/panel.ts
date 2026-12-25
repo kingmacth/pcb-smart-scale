@@ -213,6 +213,7 @@ function showPreview() {
   if (result?.status === '完成' && !plan) {
     const networks = [...new Set([
       ...(result.routingIssues ?? []).map(issue => issue.net),
+      ...(result.removedUnroutable ?? []).map(({ item }) => item.net),
       ...(result.lost ?? []).map(contact => contact.net),
       ...(result.remainingRatlines ?? []).map(flyline => flyline.net),
     ].filter(Boolean))].sort();
@@ -373,6 +374,7 @@ async function getProjectBackup() {
 button('execute').onclick = () => {
   if (button('execute').disabled) return;
   byId('backup-status').textContent = '';
+  byId('unroutable-warning').hidden = !plan?.settings.layoutFirst || !plan.settings.tracks || plan.settings.mode === 'layout';
   byId('cleanup-warning').hidden = !plan?.settings.cleanupDrcRoutes || plan.settings.mode === 'layout';
   executeDialog.showModal();
 };
@@ -430,7 +432,8 @@ async function runScale() {
   const removed = result.removedRoutes?.length ?
     ` · 已清理 ${result.removedRoutes.filter(r => r.item.kind === 'line').length} 条走线、${result.removedRoutes.filter(r => r.item.kind === 'via').length} 个过孔` : '';
   const routing = result.routingIssues?.length ? ` · 布线待核查 ${result.routingIssues.length} 项` : '';
-  status(`${result.status} · ${result.message}${removed} · ${drcStatus}${flylines}${routing}`);
+  const unroutable = result.removedUnroutable?.length ? ` · 已删除 ${result.removedUnroutable.length} 条无法处理的走线` : '';
+  status(`${result.status} · ${result.message}${unroutable}${removed} · ${drcStatus}${flylines}${routing}`);
 }
 button('undo').onclick = () => void task(async () => {
   if (!journal) return;

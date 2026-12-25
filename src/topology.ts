@@ -1,5 +1,5 @@
 import { add, bounds, contains, distance, geometryPoints, lerp, near, orthogonalAxis, project, segmentDistance, sub } from './geometry';
-import { EPS, MULTI, hasUnknownViaSpan, type Contact, type Issue, type Item, type Point, type Snapshot } from './model';
+import { EPS, MULTI, hasUnknownViaSpan, type Contact, type Issue, type Item, type Point, type Settings, type Snapshot } from './model';
 
 interface CopperShape {
   item: Item;
@@ -12,6 +12,14 @@ interface CopperShape {
 
 export function isTrace(item: Item, snapshot: Snapshot): boolean {
   return ['line', 'arc', 'polyline'].includes(item.kind) && snapshot.copperLayers.includes(item.layer ?? -1);
+}
+
+export function removableUnroutableLines(snapshot: Snapshot, settings: Settings): Set<string> {
+  const fixed = new Set([...settings.fixed, ...(settings.mode === 'groups' ? settings.groups.flat() : [])]);
+  const protectedNets = new Set([...snapshot.protectedNets, ...settings.protectedNets]);
+  if (!settings.layoutFirst || !settings.tracks || settings.mode === 'layout') return new Set();
+  return new Set(snapshot.items.filter(p => p.kind === 'line' && isTrace(p, snapshot) && p.geometry.type === 'segment' &&
+    !p.locked && !fixed.has(p.id) && (!p.net || snapshot.specialRulesKnown && !protectedNets.has(p.net))).map(p => p.id));
 }
 
 function copperShapes(items: Item[], snapshot: Snapshot): CopperShape[] {

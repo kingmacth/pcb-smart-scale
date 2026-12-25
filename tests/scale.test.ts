@@ -48,12 +48,13 @@ test('非等比缩放仅移动圆孔和双面圆形丝印的圆心', () => {
   }, { layer, width: 10 });
   source.items.push(circle('round-cutout', 11, 4000, 3500), circle('top-silk', 3, 5000, 3500),
     circle('bottom-silk', 4, 5200, 5500), circle('drill-drawing', 56, 2000, 2500));
+  source.items.push({ ...circle('all-layer-cutout', 12, 1500, 4500), kind: 'fill' });
   source.items.push(primitive('arc-cutout-a', 'arc', line(p(7100, 4800), p(6900, 4800)), { layer: 11, angle: 180 }),
     primitive('arc-cutout-b', 'arc', line(p(6900, 4800), p(7100, 4800)), { layer: 11, angle: 180 }));
   source.outline = identifyOutline(source.items.filter(p => p.layer === 11), source.ySign);
   const plan = planScale(source, routing());
   assert(!plan.issues.some(i => i.level === 'block'));
-  for (const item of source.items.filter(p => ['round-cutout', 'top-silk', 'bottom-silk', 'drill-drawing'].includes(p.id))) {
+  for (const item of source.items.filter(p => ['round-cutout', 'top-silk', 'bottom-silk', 'drill-drawing', 'all-layer-cutout'].includes(p.id))) {
     const change = plan.changes.find(c => c.id === item.id);
     assert(change?.before.type === 'polygon' && change.after?.type === 'polygon');
     const old = polygonCircle(change.before.source, 1)!, moved = polygonCircle(change.after.source, 1)!;
@@ -125,8 +126,51 @@ test('刚性组只平移，手动固定定位孔', () => {
   assert(main.before.type === 'segment' && main.after?.type === 'segment');
   assert(Math.abs((main.before.b.x - main.before.a.x) - (main.after.b.x - main.after.a.x)) < 1e-9);
   assert(!plan.changes.some(c => c.id === 'hole'));
-  assert(!plan.changes.some(c => c.id === 'bottom'));
+  assert.equal(plan.changes.find(c => c.id === 'bottom')?.after, null);
+  assert(!plan.predicted.some(p => p.id === 'bottom'));
   assert(plan.issues.some(i => i.localRoute && i.ids?.includes('bottom') && i.level === 'review'));
+});
+
+test('批量删除预览中无法重连的线段，刚性组布线和固定定位孔仍保留', async () => {
+  const source = board();
+  const plan = planScale(source, { ...defaults('groups', 186.5, 282),
+    groups: [['led', 'main', 'via']], fixed: ['hole'], cleanupDrcRoutes: false });
+  assert.equal(plan.changes.find(c => c.id === 'bottom')?.after, null);
+  const fake = testPort(source), state = makeHooks();
+  const result = await execute(fake.port, plan, state.hooks);
+  assert.equal(result.status, '完成', result.message);
+  assert.deepEqual(result.removedUnroutable?.map(r => [r.originalId, r.item.net]), [['bottom', 'N1']]);
+  assert(!result.actual?.items.some(p => p.id === 'bottom'));
+  for (const id of ['main', 'hole']) assert(result.actual?.items.some(p => p.id === id));
+  const restored = await restore(fake.port, state.current()!, state.hooks);
+  const recreated = restored.actual.items.find(p => p.id === restored.ids.bottom);
+  assert.deepEqual(recreated?.geometry, source.items.find(p => p.id === 'bottom')?.geometry);
+});
+
+test('无法写入的旧线段批量删除，保留连通的线段和受保护线段', async () => {
+  const source = board(), state = makeHooks();
+  source.items.find(p => p.id === 'branch')!.locked = true;
+  const fake = testPort(source);
+  const base = { ...defaults('routing', 186.5, 282), reconnect: false, cleanupDrcRoutes: false };
+  const attempts: string[][] = [];
+  const port: Port = {
+    ...fake.port,
+    async write(id, kind, target) {
+      if (id === 'main') throw Error('模拟原线段无法移动');
+      await fake.port.write(id, kind, target);
+    },
+    async removeLines(ids) {
+      attempts.push(ids);
+      for (const id of ids) await fake.port.removeLine(id);
+    },
+  };
+  const result = await execute(port, planScale(source, base), state.hooks);
+  assert.equal(result.status, '完成', result.message);
+  assert.deepEqual(attempts, [['main']]);
+  assert.equal(result.removedUnroutable?.[0].originalId, 'main');
+  assert(!result.actual?.items.some(p => p.id === 'main'));
+  for (const id of ['bottom', 'branch']) assert(result.actual?.items.some(p => p.id === id));
+  assert.match(JSON.stringify(reportData(source, undefined, result)), /模拟原线段无法移动/);
 });
 
 test('锁定板框和受保护网络阻止改写，无效输入拒绝预览', () => {

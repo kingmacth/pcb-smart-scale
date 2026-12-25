@@ -9,10 +9,11 @@ const name = (p: Item) => p.label ? `${p.label} [${p.id}]` : p.id;
 export function reportData(snapshot: Snapshot, plan?: Plan, result?: Result): object {
   const changed = new Map(plan?.changes.map(c => [c.id, c]) ?? []);
   const cleaned = new Set(result?.removedRoutes?.map(({ item }) => item.id));
+  const unroutable = new Set(result?.removedUnroutable?.map(({ originalId }) => originalId));
   const counts = (items: Item[]) => ({
     总数: items.length,
     计划处理: items.filter(p => changed.has(p.id)).length,
-    实际处理: result?.status === '完成' ? items.filter(p => changed.has(p.id) || cleaned.has(p.id)).length : 0,
+    实际处理: result?.status === '完成' ? items.filter(p => changed.has(p.id) || cleaned.has(p.id) || unroutable.has(p.id)).length : 0,
     计划保留: items.filter(p => !changed.has(p.id)).length,
   });
   return {
@@ -40,6 +41,9 @@ export function reportData(snapshot: Snapshot, plan?: Plan, result?: Result): ob
     执行后保留接触: result?.terminalRetained,
     执行后失去接触: result?.lost,
     布线待核查: result?.routingIssues,
+    无法处理而删除的走线: result?.removedUnroutable?.map(({ originalId, item, reason }) => ({
+      原图元: originalId, 删除图元: item.id, 网络: item.net, 原因: reason,
+    })),
     EDA重组涉及网络: result?.reorganizedNets,
     执行前DRC: result?.beforeDrc,
     执行后DRC: result?.afterDrc,
@@ -60,9 +64,9 @@ export function reportData(snapshot: Snapshot, plan?: Plan, result?: Result): ob
     图元恢复ID: result?.restoredLineIds,
     兼容性提示: snapshot.notices,
     预览与人工检查: plan?.issues,
-    处理对象: snapshot.items.filter(p => changed.has(p.id) || cleaned.has(p.id)).map(p => ({
+    处理对象: snapshot.items.filter(p => changed.has(p.id) || cleaned.has(p.id) || unroutable.has(p.id)).map(p => ({
       对象: name(p), 类型: p.kind, 网络: p.net,
-      操作: cleaned.has(p.id) ? '按 DRC 删除' : changed.get(p.id)?.after ? '移动或变形' : '删除',
+      操作: unroutable.has(p.id) ? '重连失败后删除' : cleaned.has(p.id) ? '按 DRC 删除' : changed.get(p.id)?.after ? '移动或变形' : '删除',
     })),
   };
 }

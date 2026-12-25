@@ -147,6 +147,7 @@ export interface Plan {
   scale: Point;
   anchor: Point;
   requiresRepour: boolean;
+  unroutableLines?: Issue[];
 }
 
 export function fingerprint(snapshot: Snapshot): string {

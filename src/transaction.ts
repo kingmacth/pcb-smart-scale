@@ -1,8 +1,8 @@
 import { errorText } from './adapter';
 import { chooseRouteRemovals, componentConflicts, newCleanupViolations, type ComponentConflict, type RouteRemoval } from './drc-cleanup';
 import { distance, sameGeometry, sub } from './geometry';
-import { DIMENSION_TOLERANCE, EPS, MIL_MM, fingerprint, type Change, type Contact, type Item, type Plan, type Snapshot } from './model';
-import { contacts, isTrace, lostContacts, missingNativeContacts, reconnect } from './topology';
+import { DIMENSION_TOLERANCE, EPS, MIL_MM, MULTI, fingerprint, type Change, type Contact, type Item, type Plan, type Snapshot } from './model';
+import { contacts, isTrace, lostContacts, missingNativeContacts, reconnect, removableUnroutableLines } from './topology';
 
 export interface Port {
   ensureDocument(document: string): Promise<void>;
@@ -57,6 +57,7 @@ export interface Result {
   newRatlines?: IPCB_Ratline[];
   remainingRatlines?: IPCB_Ratline[];
   removedRoutes?: RouteRemoval[];
+  removedUnroutable?: Array<{ originalId: string; item: Item; reason: string }>;
   removedContacts?: Contact[];
   componentConflicts?: ComponentConflict[];
   terminalRetained?: number;
@@ -279,7 +280,8 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
   const originals = new Map(original.items.map(p => [p.id, p]));
   const routeItem = (p: Item) => p.kind === 'via' || isTrace(p, original);
   const outlineIds = new Set(original.outline.ids);
-  const layoutItem = (p: Item) => p.kind === 'component' || p.kind === 'pad' || outlineIds.has(p.id);
+  const layoutItem = (p: Item) => p.kind === 'component' || p.kind === 'pad' || outlineIds.has(p.id) ||
+    p.kind === 'fill' && p.layer === MULTI;
   function routeReview(message: string, id?: string) {
     routingIssues.push({ level: 'review', message, ids: id ? [id] : undefined, net: id ? originals.get(id)?.net : undefined });
   }
@@ -305,11 +307,17 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
   let newRatlines: IPCB_Ratline[] | undefined;
   let remainingRatlines: IPCB_Ratline[] | undefined;
   let removedRoutes: RouteRemoval[] | undefined, removedContacts: Contact[] | undefined;
+  let removedUnroutable: Result['removedUnroutable'];
   const expected = plan.predicted.map(p => ({ ...p }));
   const affected = new Map(changes.map(c => [c.id, c]));
   let layoutVerified = false;
   let poursReady = !original.items.some(p => p.kind === 'pour');
   const aliases = new Map<string, string>();
+  const eligibleUnroutable = removableUnroutableLines(original, settings);
+  const plannedUnroutable = new Map((plan.unroutableLines ?? []).flatMap(issue =>
+    (issue.ids ?? []).filter(id => eligibleUnroutable.has(id)).map(id => [id, issue.message] as const)));
+  const failedWrites = new Map<string, string>();
+  const routingConflicts = new Map<string, string>();
   const skipped = new Set<string>();
   const reorganizedNets = new Set<string>();
   function verifyLayout(actual: Snapshot) {
@@ -360,15 +368,16 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
         const occupied = new Set(aliases.values());
         const candidates = (inventory ?? []).filter(p => equivalentRoute(source, p) &&
           (p.id === source.id || !originals.has(p.id) && !occupied.has(p.id)));
+        const originalStillPresent = inventory?.some(p => p.id === source.id);
         const target = candidates.filter(p => routeAt(p, change.after!, original.ySign));
         const prior = candidates.filter(p => p.id !== source.id && routeAt(p, change.before, original.ySign));
-        if (target.length === 1) {
+        if (target.length === 1 && (!originalStillPresent || target[0].id === source.id)) {
           aliases.set(change.id, target[0].id);
           journal.routeIdentityChanged ||= target[0].id !== change.id;
           return;
         }
-        if (coversTrace(source, change.after, inventory ?? [])) return;
-        if (prior.length === 1) {
+        if (!originalStillPresent && coversTrace(source, change.after, inventory ?? [])) return;
+        if (!originalStillPresent && prior.length === 1) {
           await port.ensureDocument(original.document);
           try {
             await port.write(prior[0].id, change.kind, change.after);
@@ -376,11 +385,11 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
             journal.routeIdentityChanged = true;
             return;
           } catch (retryError) {
-            routeReview(`同网络换号图元写入失败：${errorText(retryError)}`, change.id);
+            failedWrites.set(change.id, `同网络换号图元写入失败：${errorText(retryError)}`);
             return;
           }
         }
-        routeReview(`布线留待人工检查：${errorText(error)}`, change.id);
+        failedWrites.set(change.id, errorText(error));
       }
     }
     let index = 0;
@@ -410,15 +419,14 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
         const input = new Set(settings.mode === 'groups' ? settings.groups.flat() : []);
         const issues: Plan['issues'] = [];
         reconnect(original.items, targets, original, p => !affected.has(p.id) || input.has(p.id), issues);
-        const blockedNets = new Set(issues.filter(issue => issue.level === 'block' && !issue.localRoute).map(issue => issue.net));
-        const blockedRoutes = new Set(issues.filter(issue => issue.level === 'block' && issue.localRoute)
+        const blockedRoutes = new Set(issues.filter(issue => issue.level === 'block')
           .flatMap(issue => issue.ids ?? []));
         for (const p of targets) {
           const change = affected.get(p.id);
           if (!change || !isTrace(p, original)) continue;
-          if (!input.has(p.id) && (blockedRoutes.has(p.id) || blockedNets.has(p.net))) {
+          if (!input.has(p.id) && blockedRoutes.has(p.id)) {
             skipped.add(p.id);
-            routeReview('按实际焊盘和过孔位置重连时出现冲突，该走线留待人工调整', p.id);
+            routingConflicts.set(p.id, '按实际焊盘和过孔位置重连时出现冲突');
           } else {
             change.after = p.geometry;
           }
@@ -427,7 +435,7 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
         hooks.save(journal);
       }
       for (; index < changes.length && !hooks.cancelled(); index++) {
-        if (skipped.has(changes[index].id)) continue;
+        if (skipped.has(changes[index].id) || plannedUnroutable.has(changes[index].id)) continue;
         await write(changes[index], index, true);
       }
       if (hooks.cancelled()) routeReview('已停止后续布线处理，保留已核对的缩放布局');
@@ -467,7 +475,66 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
       hooks.progress({ phase: '批量删除已确认的直走线', done: index, total: changes.length, failed: 0 });
       await port.removeLines!(changes.slice(index).map(change => change.id));
     }
-    if (plan.requiresRepour) {
+    let fallbackBatch: NonNullable<Result['removedUnroutable']> = [];
+    if (layoutFirst && !hooks.cancelled() && (eligibleUnroutable.size || failedWrites.size || routingConflicts.size)) {
+      await commitGroup();
+      const readback = await port.read();
+      verifyLayout(readback);
+      const readById = new Map(readback.items.map(p => [p.id, p]));
+      const claimed = new Set<string>();
+      const unsuccessful = new Map([...failedWrites, ...plannedUnroutable, ...routingConflicts]);
+      for (const change of changes) {
+        if (!change.after || !eligibleUnroutable.has(change.id) || unsuccessful.has(change.id)) continue;
+        const source = originals.get(change.id)!;
+        const existing = readById.get(aliases.get(change.id) ?? change.id);
+        if (existing && equivalentRoute(source, existing) && routeAt(existing, change.after, readback.ySign)) continue;
+        unsuccessful.set(change.id, '回读走线未达到目标几何');
+      }
+      for (const [id, reason] of unsuccessful) {
+        const source = originals.get(id)!;
+        const target = affected.get(id)?.after;
+        const existing = readById.get(aliases.get(id) ?? id);
+        const forced = plannedUnroutable.has(id) || routingConflicts.has(id);
+        if (!forced && target && (existing ? equivalentRoute(source, existing) && routeAt(existing, target, readback.ySign) :
+          coversTrace(source, target, readback.items))) continue;
+        if (!eligibleUnroutable.has(id)) {
+          routeReview(`图元留待人工检查：${reason}`, id);
+          continue;
+        }
+        const otherOwners = !existing && original.items.some(p => p.id !== id &&
+          equivalentRoute(source, p) && routeAt(p, source.geometry, original.ySign));
+        const prior = existing ? [existing] : otherOwners ? [] :
+          readback.items.filter(p => !originals.has(p.id) && routeAt(p, source.geometry, readback.ySign));
+        const matches = prior.filter(p => !p.locked && equivalentRoute(source, p));
+        if (matches.length !== 1 || claimed.has(matches[0].id)) {
+          routeReview(`无法确认待删除的线段：${reason}`, id);
+          continue;
+        }
+        claimed.add(matches[0].id);
+        fallbackBatch.push({ originalId: id, item: matches[0], reason });
+      }
+      if (fallbackBatch.length && !hooks.cancelled()) {
+        await startGroup();
+        await port.ensureDocument(original.document);
+        journal.cleanup ??= [];
+        journal.cleanup.push(...fallbackBatch.map(({ item, originalId }) => ({
+          id: originalId, kind: 'line' as const, before: item.geometry, after: null,
+        })));
+        journal.routeIdentityChanged ||= fallbackBatch.some(({ item, originalId }) => item.id !== originalId);
+        hooks.save(journal);
+        hooks.progress({ phase: `删除无法处理的直走线（${fallbackBatch.length} 条）`,
+          done: changes.length, total: changes.length, failed: 0 });
+        await inspect('部分直走线未能删除', async () => {
+          if (port.removeLines) await port.removeLines(fallbackBatch.map(({ item }) => item.id));
+          else for (const { item } of fallbackBatch) {
+            if (hooks.cancelled()) break;
+            await port.ensureDocument(original.document);
+            await port.removeLine(item.id);
+          }
+        });
+      } else fallbackBatch = [];
+    }
+    if (plan.requiresRepour || fallbackBatch.length && settings.repour && original.canRepour && !poursReady) {
       if (hooks.cancelled() && !layoutFirst) throw Error('操作已取消');
       await port.ensureDocument(original.document);
       journal.repour = true;
@@ -486,8 +553,19 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
       if (layoutFirst) verifyLayout(actual);
       else verifyItems(expected, actual);
     }
-    lost = [...lostContacts(plan.contacts.filter(c => !c.nativeOnly), contacts(actual.items, actual)),
-      ...missingNativeContacts(plan.contacts, actual.items)];
+    const fallbackIds = new Set<string>();
+    if (fallbackBatch.length) {
+      const present = new Set(actual.items.map(p => p.id));
+      removedUnroutable = fallbackBatch.filter(({ item }) => !present.has(item.id));
+      for (const { originalId } of removedUnroutable) fallbackIds.add(originalId);
+      for (const { originalId } of fallbackBatch) {
+        if (!fallbackIds.has(originalId)) routeReview('编辑器未确认删除该直走线', originalId);
+      }
+    }
+    const retainedContacts = plan.contacts.filter(c => !fallbackIds.has(c.a) && !fallbackIds.has(c.b));
+    removedContacts = plan.contacts.filter(c => fallbackIds.has(c.a) || fallbackIds.has(c.b));
+    lost = [...lostContacts(retainedContacts.filter(c => !c.nativeOnly), contacts(actual.items, actual)),
+      ...missingNativeContacts(retainedContacts, actual.items)];
     if (settings.drc) {
       hooks.progress({ phase: '执行缩放后 DRC', done: changes.length, total: changes.length, failed: 0 });
       afterDrc = await inspect('缩放后 DRC 未完成', () => port.drc());
@@ -554,8 +632,8 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
         removedRoutes = selected.filter(({ item }) => !actualIds.has(item.id));
         removedIds.clear();
         for (const { item } of removedRoutes) removedIds.add(item.id);
-        removedContacts = plan.contacts.filter(c => removedIds.has(c.a) || removedIds.has(c.b));
-        const stillPresent = plan.contacts.filter(c => !removedIds.has(c.a) && !removedIds.has(c.b));
+        removedContacts.push(...retainedContacts.filter(c => removedIds.has(c.a) || removedIds.has(c.b)));
+        const stillPresent = retainedContacts.filter(c => !removedIds.has(c.a) && !removedIds.has(c.b));
         lost = [...lostContacts(stillPresent.filter(c => !c.nativeOnly), contacts(actual.items, actual)),
           ...missingNativeContacts(stillPresent, actual.items)];
       }
@@ -574,12 +652,12 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
     const final = await port.read();
     if (layoutFirst) verifyLayout(final);
     else verifyItems(expected, final);
-    const deleted = new Set(removedRoutes?.map(({ item }) => item.id));
+    const deleted = new Set([...fallbackIds, ...(removedRoutes ?? []).map(({ item }) => item.id)]);
     if (!layoutFirst && settings.mode !== 'layout' &&
         missingNativeContacts(plan.contacts.filter(c => !deleted.has(c.a) && !deleted.has(c.b)), final.items).length) {
       throw Error('命令组提交后，EDA 无法确认原有偏心接触');
     }
-    if (removedRoutes?.length || layoutFirst && journal.cleanup) {
+    if (settings.drc && (removedRoutes?.length || layoutFirst && journal.cleanup?.some(c => !fallbackIds.has(c.id)))) {
       hooks.progress({ phase: '执行清理后 DRC', done: changes.length, total: changes.length, failed: 0 });
       afterDrc = await inspect('清理后 DRC 未完成', () => port.drc());
       newDrc = beforeDrc && afterDrc ? drcDelta(beforeDrc, afterDrc) : undefined;
@@ -626,10 +704,10 @@ export async function execute(port: Port, plan: Plan, hooks: Hooks): Promise<Res
     journal.state = 'committed';
     journal.finalFingerprint = fingerprint(final);
     hooks.save(journal);
-    const manualReview = !!(routingIssues.length || newDrc?.length || newRatlines?.length) || lost.length > 0 ||
+    const manualReview = !!(routingIssues.length || removedUnroutable?.length || newDrc?.length || newRatlines?.length) || lost.length > 0 ||
       cleanupEnabled && !!(afterDrc?.length || removedRoutes?.length || remainingRatlines?.length);
     return { status: '完成', message: manualReview ? (layoutFirst ? '布局缩放完成，布线余项见处理报告' : '已保留缩放结果，需人工修复报告中的问题') : '已写入并重新读取 PCB',
-      actual: final, beforeDrc, afterDrc, newDrc, lost, newRatlines, remainingRatlines, removedRoutes, removedContacts,
+      actual: final, beforeDrc, afterDrc, newDrc, lost, newRatlines, remainingRatlines, removedRoutes, removedUnroutable, removedContacts,
       componentConflicts: afterDrc && componentConflicts(final, afterDrc),
       routingIssues, reorganizedNets: [...reorganizedNets].sort(),
       manualReview, processed,
