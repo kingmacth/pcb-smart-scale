@@ -1,0 +1,10 @@
+node_modules/
+dist/
+release/
+*.epro
+*.epro2
+*.eprj3
+*.epcb
+*.epcb2
+tests/desktop-report.json
+scripts/repair-clearance.py

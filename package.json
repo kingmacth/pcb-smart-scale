@@ -1,0 +1,19 @@
+{
+  "name": "pcb-smart-scale",
+  "version": "0.1.6",
+  "scripts": {
+    "test": "tsx --test tests/*.test.ts",
+    "build": "node scripts/build.mjs",
+    "check": "tsc --noEmit"
+  },
+  "type": "module",
+  "private": true,
+  "devDependencies": {
+    "@jlceda/pro-api-types": "0.4.34",
+    "@types/node": "26.6.12",
+    "esbuild": "0.28.2",
+    "jszip": "3.10.2",
+    "tsx": "4.23.16",
+    "typescript": "7.1.2"
+  }
+}

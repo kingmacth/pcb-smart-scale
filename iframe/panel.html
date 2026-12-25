@@ -1,0 +1,101 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>PCB 智能缩放</title>
+  <!-- PANEL_STYLE -->
+</head>
+<body>
+  <header>
+    <div><h1>PCB 智能缩放</h1><p id="document-info">正在连接 PCB 编辑器…</p></div>
+    <button id="read">重新读取 PCB 尺寸</button>
+  </header>
+  <main>
+    <section class="controls" aria-label="缩放设置">
+      <h2>尺寸设置</h2>
+      <table>
+        <thead><tr><th>参数</th><th>X 宽度</th><th>Y 高度</th></tr></thead>
+        <tbody>
+          <tr><th>当前尺寸</th><td id="old-x">—</td><td id="old-y">—</td></tr>
+          <tr><th>目标尺寸 / mm</th><td><input aria-label="目标宽度 mm" id="width" type="number" step="0.001" min="0.001"></td><td><input aria-label="目标高度 mm" id="height" type="number" step="0.001" min="0.001"></td></tr>
+          <tr><th>缩放比例</th><td id="scale-x">—</td><td id="scale-y">—</td></tr>
+          <tr><th>尺寸变化</th><td id="delta-x">—</td><td id="delta-y">—</td></tr>
+        </tbody>
+      </table>
+      <div class="line"><label><input id="ratio" type="checkbox"> 锁定宽高比</label><span id="area"></span></div>
+      <label for="anchor">缩放基准</label>
+      <select id="anchor">
+        <option value="bottomLeft">左下角</option><option value="center">中心</option>
+        <option value="topLeft">左上角</option><option value="topRight">右上角</option>
+        <option value="bottomRight">右下角</option><option value="custom">自定义坐标</option>
+      </select>
+      <div id="custom" class="line" hidden>
+        <label>X / mm <input id="custom-x" type="number" value="0" step="0.001"></label>
+        <label>Y / mm <input id="custom-y" type="number" value="0" step="0.001"></label>
+      </div>
+      <h2>工作模式</h2>
+      <select id="mode" aria-label="工作模式">
+        <option value="routing">B · 保留布线</option><option value="layout">A · 仅缩放布局</option>
+        <option value="groups">C · 分组智能缩放</option>
+      </select>
+      <fieldset id="layout-options" hidden>
+        <legend>现有走线</legend>
+        <label><input type="radio" name="old-tracks" id="retain-tracks" checked> 保留旧走线供参考</label>
+        <label><input type="radio" name="old-tracks" id="delete-tracks"> 删除待重新布线的直走线</label>
+      </fieldset>
+      <fieldset id="group-options" hidden>
+        <legend>刚性组</legend>
+        <div class="line"><button id="add-group">将 PCB 选区加入新组</button><button id="clear-groups">清空组</button></div>
+        <p id="group-info">请在 PCB 编辑器中选取元件和局部布线。</p>
+      </fieldset>
+      <details open>
+        <summary>处理对象和校验</summary>
+        <div class="check-grid" id="options"></div>
+      </details>
+      <details>
+        <summary>固定位置和网络约束</summary>
+        <div class="line"><button id="add-fixed">固定 PCB 选区</button><button id="clear-fixed">清空固定对象</button></div>
+        <p id="fixed-info">尚未添加固定对象</p>
+        <label for="nets">保护网络（每行一个，例如阻抗线或大电流网络）</label>
+        <textarea id="nets" rows="2"></textarea>
+      </details>
+    </section>
+    <section class="review" aria-label="预览与处理结果">
+      <div class="line"><h2>缩放预览</h2><span class="legend"><i></i> 当前 <i></i> 目标</span></div>
+      <canvas id="preview-board" aria-label="当前 PCB 和目标 PCB 叠加预览"></canvas>
+      <p id="counts">读取 PCB 后显示图元统计。</p>
+      <div id="notices" aria-live="polite"></div>
+      <progress id="progress" value="0" max="1"></progress>
+      <p id="status" role="status">正在读取 PCB…</p>
+    </section>
+  </main>
+  <footer>
+    <div class="safety">
+      <label id="delete-confirm-wrap" hidden><input type="checkbox" id="delete-confirm"> 我确认删除预览列出的直走线</label>
+    </div>
+    <div class="actions">
+      <button id="backup">导出工程备份</button>
+      <button id="report">导出处理报告</button>
+      <button id="recovery-log" hidden>导出恢复记录</button>
+      <button id="preview">预览缩放</button>
+      <button id="execute" class="primary" disabled>执行缩放</button>
+      <button id="undo" disabled>撤销本次缩放</button>
+      <button id="cancel" hidden>取消执行</button>
+      <button id="close">关闭</button>
+    </div>
+  </footer>
+  <dialog id="execute-confirm" aria-labelledby="execute-confirm-title">
+    <h2 id="execute-confirm-title">执行前备份提醒</h2>
+    <p>缩放会修改当前 PCB。建议在工程副本中执行，并将执行前的备份导出到本地。</p>
+    <p id="cleanup-warning" hidden>缩放后将自动删除存在 DRC 冲突的直走线和过孔，可能需要按飞线补线。涉及元件的冲突会在完成后列出。</p>
+    <p id="backup-status" role="status"></p>
+    <div class="actions">
+      <button id="confirm-backup">导出备份</button>
+      <button id="confirm-continue" class="primary">继续执行</button>
+      <button id="confirm-cancel" autofocus>取消</button>
+    </div>
+  </dialog>
+  <!-- PANEL_SCRIPT -->
+</body>
+</html>

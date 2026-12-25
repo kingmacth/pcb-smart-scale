@@ -1,0 +1,28 @@
+{
+  "name": "pcb-smart-scale",
+  "uuid": "9ef82eef4f1348c7a48d64c5087abe74",
+  "displayName": "PCB 智能缩放",
+  "description": "按目标宽高移动 PCB 布局并核对走线连接。",
+  "version": "0.1.6",
+  "publisher": "pcb-smart-scale",
+  "engines": { "eda": "^4.1.140" },
+  "license": "UNLICENSED",
+  "repository": { "type": "extension-store", "url": "" },
+  "categories": ["PCB"],
+  "keywords": ["PCB", "Scale"],
+  "images": { "logo": "./images/logo.png" },
+  "homepage": "",
+  "bugs": "",
+  "entry": "./dist/index",
+  "activationEvents": {},
+  "dependentExtensions": {},
+  "headerMenus": {
+    "pcb": [
+      {
+        "id": "pcb-smart-scale",
+        "title": "PCB 智能缩放",
+        "menuItems": [{ "id": "openScale", "title": "PCB 智能缩放", "registerFn": "openScale" }]
+      }
+    ]
+  }
+}
